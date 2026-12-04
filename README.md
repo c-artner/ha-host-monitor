@@ -116,11 +116,21 @@ Die Entity-IDs entstehen aus `DEVICE_NAME` und dem Entity-Namen, zum Beispiel
 | Update | Systempakete (apt) |
 | Update | Docker `<dienst>` (eine pro Compose-Dienst) |
 
+<img width="331" height="640" alt="grafik" src="https://github.com/user-attachments/assets/4c3cc3ec-2391-41a1-b8f4-1930ef2abbef" />
+
+<img width="331" height="796" alt="grafik" src="https://github.com/user-attachments/assets/49c7b095-f894-4a46-a9ba-1450f8dd1e25" />
+
+<img width="334" height="101" alt="grafik" src="https://github.com/user-attachments/assets/7ba50692-51ef-4a59-b6e7-3995cef6f6fc" />
+
+
 **Systempakete** zeigt „Update verfügbar“, sobald `apt` Updates bereithält. Die Kategorien stammen aus der
 apt-Simulation: *Sicherheit* (Paket kommt aus einem `-security`-Repository, ohne Kernel), *Kernel* (`linux-image-*`,
 `linux-headers-*`, `linux-generic` …, mit Hinweis `[Sicherheit]`) und *Sonstige*. „Installieren“ startet das normale
 Upgrade; bringt nur noch ein Full-Upgrade etwas, startet es dieses. Die Liste wird alle 30 Minuten aktualisiert
 und zeigt je Kategorie höchstens 40 Pakete.
+
+<img width="464" height="243" alt="grafik" src="https://github.com/user-attachments/assets/32fbf370-4c69-492d-9aa7-7e09548d9f23" />
+
 
 **Update Status** hat die Werte `idle`, `running`, `running_full`, `done`, `failed`,
 `done_full_upgrade_available` und `done_reboot_required`.
@@ -128,6 +138,9 @@ und zeigt je Kategorie höchstens 40 Pakete.
 den Neustart ablehnt (zum Beispiel wegen einer aktiven Inhibitor-Sperre).
 
 ## Docker-Updates mit Diun
+
+<img width="464" height="243" alt="grafik" src="https://github.com/user-attachments/assets/0759f1cc-430e-4291-86cb-37a030c761f5" />
+
 
 1. Diun zum Compose-Projekt hinzufügen, siehe [`examples/docker-compose.diun.yml`](examples/docker-compose.diun.yml).
 2. `DIUN_NOTIF_MQTT_TOPIC` muss zu `DIUN_TOPIC` des Scripts passen. Beide müssen denselben Broker nutzen.
