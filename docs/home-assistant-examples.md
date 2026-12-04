@@ -74,3 +74,31 @@ actions:
       title: Linux Host
       message: "RAM-Auslastung seit 5 Minuten über 90 %."
 ```
+
+## Systempakete nach Kategorie anzeigen
+
+Markdown-Karte mit den Sicherheitsupdates und ihren Versionen (Attribut `packages` des Sensors):
+
+```yaml
+type: markdown
+title: Sicherheitsupdates
+content: >
+  {% set pk = state_attr('sensor.linux_host_sicherheitsupdates', 'packages') or [] %}
+  {% for p in pk %}- {{ p }}
+  {% else %}Keine offenen Sicherheitsupdates.{% endfor %}
+```
+
+Benachrichtigung bei neuen Sicherheitsupdates:
+
+```yaml
+alias: Sicherheitsupdates verfügbar
+triggers:
+  - trigger: numeric_state
+    entity_id: sensor.linux_host_sicherheitsupdates
+    above: 0
+actions:
+  - action: persistent_notification.create
+    data:
+      title: Linux Host
+      message: "{{ states('sensor.linux_host_sicherheitsupdates') }} Sicherheitsupdates verfügbar"
+```

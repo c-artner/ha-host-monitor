@@ -8,6 +8,7 @@ Linux-Host (Ubuntu) -> Home Assistant ueber MQTT (Auto-Discovery)
 - Status: meldet, wenn ein Full-Upgrade zusaetzliche Pakete bringen wuerde
 - Schalter: GNOME-Desktop an/aus (graphical.target <-> multi-user.target)
 - Buttons: Neustart / Herunterfahren (mit Verzoegerung) und Abbrechen
+- Update-Entity "Systempakete" und Sensoren: Sicherheits-/Kernel-/sonstige Updates mit Versionen
 - Sensor "Letztes Update": Zeitpunkt, Ergebnis, Dauer, Paketzahl und apt-Ausgabe
 - Diun-Bruecke: liest Diun-Meldungen (MQTT), ordnet sie Compose-Containern zu und
   legt pro Service eine HA-Update-Entity an; "Installieren" fuehrt
@@ -22,6 +23,7 @@ import glob
 import json
 import logging
 import os
+import platform
 import re
 import signal
 import socket
@@ -61,6 +63,7 @@ DOCKER_SYNC_INTERVAL = 300  # Sekunden zwischen Container-Abgleichen
 DOCKER_PRUNE = os.environ.get("DOCKER_PRUNE", "false").lower() == "true"  # alte Images nach Update loeschen
 STATE_DIR = os.environ.get("STATE_DIRECTORY", "/var/lib/ha-host-monitor")  # von systemd (StateDirectory=)
 POWER_DELAY_MIN = int(os.environ.get("POWER_DELAY_MIN", "1"))  # Minuten bis Neustart/Herunterfahren
+MAX_LISTED = 40  # Pakete pro Kategorie, die als Attribut in HA sichtbar sind
 LOG_LINES = 40  # Zeilen der apt-Ausgabe, die in HA sichtbar bleiben
 SHUTDOWN_SCHEDULE_FILE = "/run/systemd/shutdown/scheduled"  # von systemd bei 'shutdown +N' angelegt
 
@@ -76,6 +79,9 @@ CMD_SHUTDOWN_TOPIC = f"system/{NODE_ID}/cmd/shutdown"
 CMD_POWER_CANCEL_TOPIC = f"system/{NODE_ID}/cmd/power_cancel"
 POWER_STATE_TOPIC = f"system/{NODE_ID}/power_state"
 LAST_UPDATE_TOPIC = f"system/{NODE_ID}/last_update"
+UPDATES_TOPIC = f"system/{NODE_ID}/updates"  # Updates nach Kategorie (JSON)
+SYSTEM_UPDATE_STATE_TOPIC = f"system/{NODE_ID}/system_update/state"  # HA-Update-Entity
+CMD_SYSTEM_INSTALL_TOPIC = f"system/{NODE_ID}/cmd/system_install"
 HA_STATUS_TOPIC = f"{DISCOVERY_PREFIX}/status"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -88,7 +94,8 @@ _update_status = "idle"
 _last_update = {}  # Ergebnis des letzten System-Updates (wird in STATE_DIR gespeichert)
 _power_error = ""  # '' | 'error_blocked' | 'error' - letzter fehlgeschlagener Neustart/Shutdown-Versuch
 _docker_client = None
-_upd_cache = {"ts": 0.0, "count": None, "extra": [], "remove": []}
+_upd_cache = {"ts": 0.0, "count": None, "groups": {}, "extra": [], "extra_detail": [], "remove": []}
+_last_system_payload = ""  # zuletzt gemeldeter Stand der System-Update-Entity
 
 _ent_lock = threading.RLock()
 _docker_update_lock = threading.Lock()
@@ -219,25 +226,55 @@ def get_gui_state():
         return "OFF"
 
 
+_INST_RE = re.compile(r"^Inst (\S+)(?: \[([^\]]+)\])? \((\S+)(?: (.*?))?(?: \[[^\]]*\])?\)")
+_KERNEL_RE = re.compile(
+    r"^linux-(?:(?:image|headers|modules|modules-extra|tools|buildinfo|cloud-tools|source)-|generic|lowlatency|oem|virtual)")
+
+
 def _simulate(subcmd):
-    """Simuliert apt-get <subcmd>; liefert (Inst-Pakete, Remv-Pakete) oder None."""
+    """Simuliert apt-get <subcmd>; liefert (Inst-Pakete als Dicts, Remv-Paketnamen) oder None."""
     res = run(["apt-get", "-s", subcmd], timeout=120)
     if not res or res.returncode != 0:
         return None
     inst, remv = [], []
     for line in res.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[0] == "Inst":
-            inst.append(parts[1])
-        elif len(parts) >= 2 and parts[0] == "Remv":
+        if len(parts) < 2:
+            continue
+        if parts[0] == "Inst":
+            m = _INST_RE.match(line)
+            inst.append({"name": parts[1], "old": (m.group(2) or "") if m else "",
+                         "new": m.group(3) if m else "", "security": bool(m and "-security" in (m.group(4) or ""))})
+        elif parts[0] == "Remv":
             remv.append(parts[1])
     return inst, remv
+
+
+def describe_package(pkg):
+    """'gdm3: 50.1-0ubuntu0.1 -> 50.3-0ubuntu0.2' (bzw. '(neu)' bei neu installierten Paketen)."""
+    if not pkg["old"]:
+        return f"{pkg['name']} (neu)"
+    return f"{pkg['name']}: {pkg['old']} → {pkg['new']}"
+
+
+def group_updates(pkgs):
+    """Ordnet Pakete einer Kategorie zu: Kernel, Sicherheit (ohne Kernel) oder Sonstige."""
+    groups = {"security": [], "kernel": [], "other": []}
+    for pkg in pkgs:
+        if _KERNEL_RE.match(pkg["name"]):
+            groups["kernel"].append(describe_package(pkg) + (" [Sicherheit]" if pkg["security"] else ""))
+        elif pkg["security"]:
+            groups["security"].append(describe_package(pkg))
+        else:
+            groups["other"].append(describe_package(pkg))
+    return {k: sorted(v) for k, v in groups.items()}
 
 
 def get_update_info():
     """
     Gecachte Update-Infos (nur Simulation, aendert nichts):
     - count:  Pakete, die ein normales 'upgrade' installiert
+    - groups: diese Pakete nach Kategorie (security / kernel / other) mit Versionen
     - extra:  zusaetzliche Pakete, die erst 'full-upgrade' installiert
               (zurueckgehaltene Updates / neue Abhaengigkeiten, z.B. Kernel)
     - remove: Pakete, die 'full-upgrade' entfernen wuerde
@@ -249,8 +286,12 @@ def get_update_info():
     full = _simulate("full-upgrade")
     if normal is not None:
         _upd_cache["count"] = len(normal[0])
+        _upd_cache["groups"] = group_updates(normal[0])
     if normal is not None and full is not None:
-        _upd_cache["extra"] = sorted(set(full[0]) - set(normal[0]))
+        known = {p["name"] for p in normal[0]}
+        extra = [p for p in full[0] if p["name"] not in known]
+        _upd_cache["extra"] = sorted({p["name"] for p in extra})
+        _upd_cache["extra_detail"] = sorted(describe_package(p) for p in extra)
         _upd_cache["remove"] = sorted(set(full[1]))
     return _upd_cache
 
@@ -286,6 +327,70 @@ def set_update_status(client, status):
     global _update_status
     _update_status = status
     client.publish(UPDATE_STATE_TOPIC, status, qos=1, retain=True)
+    publish_system_update(client)  # 'in_progress' der Update-Entity aktualisieren
+
+
+def _os_name():
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return platform.system()
+
+
+def _capped(items):
+    if len(items) <= MAX_LISTED:
+        return list(items)
+    return list(items[:MAX_LISTED]) + [f"... und {len(items) - MAX_LISTED} weitere"]
+
+
+def publish_system_update(client, force=False):
+    """Meldet verfuegbare System-Updates nach Kategorie (Sensoren + HA-Update-Entity). Nutzt nur den Cache."""
+    global _last_system_payload
+    if _upd_cache["count"] is None:
+        return  # noch keine Simulation gelaufen
+    groups = {k: _upd_cache["groups"].get(k, []) for k in ("security", "kernel", "other")}
+    extra, remove, total = _upd_cache["extra_detail"], _upd_cache["remove"], _upd_cache["count"]
+    listing = {
+        "total": total, "security": len(groups["security"]), "kernel": len(groups["kernel"]),
+        "other": len(groups["other"]), "full_upgrade_extra": len(extra), "removals": len(remove),
+        "packages": {k: _capped(v) for k, v in groups.items()},
+        "full_upgrade_packages": _capped(extra), "removal_packages": _capped(remove),
+    }
+    os_name = _os_name()
+    installed = f"{os_name} · Kernel {platform.release()}"
+    bits = ([f"{total} Updates"] if total else []) + ([f"{len(extra)} nur mit Full-Upgrade"] if extra else [])
+    latest = f"{os_name} · {' + '.join(bits)}" if bits else installed
+    summary = []
+    if total:
+        names = (("security", "Sicherheit"), ("kernel", "Kernel"), ("other", "Sonstige"))
+        cats = ", ".join(f"{listing[k]} {label}" for k, label in names if listing[k])
+        summary.append(f"{total} Updates" + (f": {cats}" if cats else ""))
+    if extra:
+        summary.append(f"Full-Upgrade bringt {len(extra)} weitere Pakete")
+    if remove:
+        summary.append(f"entfernt {len(remove)} Pakete")
+    if reboot_required():
+        summary.append("Neustart erforderlich")
+    state = {
+        "installed_version": installed, "latest_version": latest, "title": "Systempakete (apt)",
+        "in_progress": _update_status in ("running", "running_full"),
+        "release_summary": (". ".join(summary) or "System ist aktuell")[:255],
+    }
+    payload = json.dumps([listing, state], sort_keys=True)
+    if payload == _last_system_payload and not force:
+        return
+    _last_system_payload = payload
+    client.publish(UPDATES_TOPIC, json.dumps(listing), qos=1, retain=True)
+    client.publish(SYSTEM_UPDATE_STATE_TOPIC, json.dumps(state), qos=1, retain=True)
+
+
+def install_system_updates(client):
+    """Install-Button der Update-Entity: 'upgrade'; 'full-upgrade', wenn nur dieses noch etwas bringt."""
+    run_update(client, full=not _upd_cache["count"] and bool(_upd_cache["extra"]))
 
 
 _SUMMARY_RE = re.compile(r"\d+ (?:upgraded|aktualisiert).*")
@@ -442,6 +547,15 @@ SENSORS = [
          state_class="measurement",
          attr_template="{{ {'packages': value_json.full_upgrade_extra_packages, "
                        "'removals': value_json.full_upgrade_removals} | tojson }}"),
+    dict(key="updates_security", name="Sicherheitsupdates", icon="mdi:shield-alert", state_class="measurement",
+         state_topic=UPDATES_TOPIC, value_template="{{ value_json.security }}",
+         attr_template="{{ {'packages': value_json.packages.security} | tojson }}"),
+    dict(key="updates_kernel", name="Kernel-Updates", icon="mdi:linux", state_class="measurement",
+         state_topic=UPDATES_TOPIC, value_template="{{ value_json.kernel }}",
+         attr_template="{{ {'packages': value_json.packages.kernel} | tojson }}"),
+    dict(key="updates_other", name="Sonstige Updates", icon="mdi:package-variant", state_class="measurement",
+         state_topic=UPDATES_TOPIC, value_template="{{ value_json.other }}",
+         attr_template="{{ {'packages': value_json.packages.other} | tojson }}"),
     dict(key="docker_updates_pending", name="Docker Image-Updates ausstehend", icon="mdi:docker",
          state_class="measurement",
          attr_template="{{ {'services': value_json.docker_updates_pending_list} | tojson }}"),
@@ -469,7 +583,7 @@ def publish_discovery(client):
         if "attr_topic" in s:  # ganzes JSON-Objekt als Attribute
             payload["json_attributes_topic"] = s["attr_topic"]
         if "attr_template" in s:  # Listen als Entity-Attribute
-            payload["json_attributes_topic"] = STATE_TOPIC
+            payload["json_attributes_topic"] = s.get("state_topic", STATE_TOPIC)
             payload["json_attributes_template"] = s["attr_template"]
         for src, dst in (("unit", "unit_of_measurement"), ("device_class", "device_class"),
                          ("state_class", "state_class"), ("icon", "icon"),
@@ -517,6 +631,13 @@ def publish_discovery(client):
             power_button["device_class"] = dev_class
         client.publish(f"{DISCOVERY_PREFIX}/button/{NODE_ID}_{key}/config", json.dumps(power_button), qos=1, retain=True)
 
+    system_update = {
+        "name": "Systempakete", "unique_id": f"{NODE_ID}_system_update",
+        "state_topic": SYSTEM_UPDATE_STATE_TOPIC, "command_topic": CMD_SYSTEM_INSTALL_TOPIC,
+        "payload_install": "INSTALL", "json_attributes_topic": UPDATES_TOPIC, "icon": "mdi:ubuntu", **COMMON,
+    }
+    client.publish(f"{DISCOVERY_PREFIX}/update/{NODE_ID}_system_update/config", json.dumps(system_update), qos=1, retain=True)
+
     # Update-Entities der Docker-Container (Discovery + Status erneut senden)
     sync_docker_entities(client, republish=True)
 
@@ -527,6 +648,7 @@ def publish_online_and_states(client):
     client.publish(UPDATE_STATE_TOPIC, _update_status, qos=1, retain=True)
     client.publish(POWER_STATE_TOPIC, get_power_state(), qos=1, retain=True)
     publish_last_update(client)
+    publish_system_update(client, force=True)
 
 
 # --------------------------------------------------------------------------
@@ -819,6 +941,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
     client.subscribe([
         (CMD_GUI_TOPIC, 1), (CMD_UPDATE_TOPIC, 1), (CMD_FULL_UPDATE_TOPIC, 1), (HA_STATUS_TOPIC, 1),
         (CMD_REBOOT_TOPIC, 1), (CMD_SHUTDOWN_TOPIC, 1), (CMD_POWER_CANCEL_TOPIC, 1),
+        (CMD_SYSTEM_INSTALL_TOPIC, 1),
         (DIUN_TOPIC, 1), (f"{DOCKER_PREFIX}/+/install", 1),
         (f"{DISCOVERY_PREFIX}/update/+/config", 1),  # bereits angelegte Container-Entities (Filter in on_message)
     ])
@@ -865,6 +988,8 @@ def on_message(client, userdata, msg):
         key = msg.topic[len(DOCKER_PREFIX) + 1:-len("/install")]
         if payload == "INSTALL":
             threading.Thread(target=update_container, args=(client, key), daemon=True).start()
+    elif msg.topic == CMD_SYSTEM_INSTALL_TOPIC and payload == "INSTALL":
+        threading.Thread(target=install_system_updates, args=(client,), daemon=True).start()
     elif msg.topic == CMD_GUI_TOPIC and payload in ("ON", "OFF"):
         threading.Thread(target=set_gui, args=(client, payload == "ON"), daemon=True).start()
     elif msg.topic == CMD_UPDATE_TOPIC and payload == "PRESS":
@@ -909,6 +1034,7 @@ def main():
         try:
             if client.is_connected():
                 client.publish(STATE_TOPIC, json.dumps(collect_state()), qos=1)
+                publish_system_update(client)  # nur bei Aenderung
                 client.publish(GUI_STATE_TOPIC, get_gui_state(), qos=1, retain=True)
                 client.publish(POWER_STATE_TOPIC, get_power_state(), qos=1, retain=True)
                 if time.time() - last_docker_sync >= DOCKER_SYNC_INTERVAL:

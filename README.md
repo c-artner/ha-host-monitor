@@ -20,6 +20,7 @@ und aktualisiert Docker-Compose-Dienste nach Bestätigung in Home Assistant.
 | **Sensoren** | CPU-Last und -Temperatur, GPU-Last (AMD `amdgpu`), NPU-Treiberstatus (AMD XDNA), RAM, Systemplatte, Uptime, IP-Adressen, Docker-Container (aktiv/gesamt) |
 | **System-Updates** | Button „System Updates starten“ (`apt update` + `upgrade`), Button „Full-Upgrade starten“ (`full-upgrade`) |
 | **Update-Hinweise** | Anzahl verfügbarer Updates, zusätzliche Pakete, die erst ein Full-Upgrade installiert (mit Paketliste und Entfernungen als Attribute), „Neustart erforderlich“ |
+| **System-Update-Entity** | Update-Entity „Systempakete“ mit installierter Version (Ubuntu-Release, Kernel) und Anzahl offener Updates, Zusammenfassung nach Kategorie und „Installieren“-Button. Sensoren „Sicherheitsupdates“, „Kernel-Updates“ und „Sonstige Updates“ listen die Pakete mit alter und neuer Version als Attribut |
 | **Update-Protokoll** | Sensor „Letztes Update“: Zeitpunkt, Ergebnis, Dauer, Zusammenfassung und die letzten 40 Zeilen der apt-Ausgabe |
 | **Energie** | Buttons „Neustart“ und „Herunterfahren“ (mit Verzögerung, Standard 1 Minute) und „Abbrechen“; Sensor „Geplante Aktion“ inklusive Fehleranzeige |
 | **Desktop-Schalter** | Schaltet GNOME (`gdm3`) per `graphical.target` ↔ `multi-user.target` um, dauerhaft und sofort (Headless-Betrieb) |
@@ -107,11 +108,19 @@ Die Entity-IDs entstehen aus `DEVICE_NAME` und dem Entity-Namen, zum Beispiel
 | Typ | Name |
 |---|---|
 | Sensor | CPU Auslastung, CPU Temperatur, GPU Auslastung (AMD), NPU Treiber (AMD XDNA), RAM Auslastung, Systemplatte belegt, Uptime, IP Adressen, Docker Container aktiv / gesamt |
+| Sensor | Sicherheitsupdates, Kernel-Updates, Sonstige Updates (Attribut `packages` mit Versionen) |
 | Sensor | Verfügbare Updates, Zusätzlich mit Full-Upgrade, Update Status, Letztes Update, Docker Image-Updates ausstehend, Geplante Aktion |
 | Binärsensor | Neustart erforderlich |
 | Schalter | GNOME Desktop |
 | Button | System Updates starten, Full-Upgrade starten, Neustart (in 1 Min), Herunterfahren (in 1 Min), Neustart/Herunterfahren abbrechen |
+| Update | Systempakete (apt) |
 | Update | Docker `<dienst>` (eine pro Compose-Dienst) |
+
+**Systempakete** zeigt „Update verfügbar“, sobald `apt` Updates bereithält. Die Kategorien stammen aus der
+apt-Simulation: *Sicherheit* (Paket kommt aus einem `-security`-Repository, ohne Kernel), *Kernel* (`linux-image-*`,
+`linux-headers-*`, `linux-generic` …, mit Hinweis `[Sicherheit]`) und *Sonstige*. „Installieren“ startet das normale
+Upgrade; bringt nur noch ein Full-Upgrade etwas, startet es dieses. Die Liste wird alle 30 Minuten aktualisiert
+und zeigt je Kategorie höchstens 40 Pakete.
 
 **Update Status** hat die Werte `idle`, `running`, `running_full`, `done`, `failed`,
 `done_full_upgrade_available` und `done_reboot_required`.
