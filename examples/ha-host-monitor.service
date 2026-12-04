@@ -1,0 +1,16 @@
+[Unit]
+Description=Home Assistant Host Monitor (MQTT)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/ha-host-monitor.env
+StateDirectory=ha-host-monitor
+ExecStart=/opt/ha-host-monitor/venv/bin/python /opt/ha-host-monitor/ha_host_monitor.py
+Restart=always
+RestartSec=10
+
+[Install]
+# Nicht an graphical.target haengen: Der Wechsel in den Headless-Modus
+# (systemctl isolate multi-user.target) wuerde den Dienst sonst beenden.
+WantedBy=multi-user.target

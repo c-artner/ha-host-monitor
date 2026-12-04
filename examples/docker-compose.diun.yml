@@ -1,0 +1,32 @@
+# Diun als Dienst in einem bestehenden Compose-Projekt.
+# Diun meldet neue Images per MQTT; ha_host_monitor.py liest die Meldungen mit.
+#
+# Wichtig:
+# - DIUN_NOTIF_MQTT_TOPIC muss zu DIUN_TOPIC des Scripts passen (Standard: docker/diun).
+# - Gueltige Variable ist DIUN_PROVIDERS_DOCKER_WATCHBYDEFAULT.
+#   DIUN_PROVIDERS_DOCKER_WATCH und DIUN_WATCHDOG gibt es nicht, Diun startet damit nicht.
+# - Zugangsdaten besser ueber eine .env-Datei (chmod 600) statt direkt in dieser Datei setzen.
+
+services:
+  diun:
+    image: crazymax/diun:latest
+    container_name: diun
+    command: serve
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./diun-data:/data
+    environment:
+      - TZ=Europe/Vienna
+      - DIUN_WATCH_SCHEDULE=0 */6 * * *          # 0, 6, 12 und 18 Uhr
+      - DIUN_PROVIDERS_DOCKER=true
+      - DIUN_PROVIDERS_DOCKER_WATCHBYDEFAULT=true
+      # MQTT-Benachrichtigung
+      - DIUN_NOTIF_MQTT_SCHEME=mqtt
+      - DIUN_NOTIF_MQTT_HOST=<mqtt-broker>
+      - DIUN_NOTIF_MQTT_PORT=1883
+      - DIUN_NOTIF_MQTT_USERNAME=<mqtt-benutzer>
+      - DIUN_NOTIF_MQTT_PASSWORD=<passwort>
+      - DIUN_NOTIF_MQTT_CLIENT=diun
+      - DIUN_NOTIF_MQTT_TOPIC=docker/diun
+      - DIUN_NOTIF_MQTT_QOS=1                    # Diun meldet eine Aenderung nur einmal
