@@ -199,6 +199,17 @@ Das Script ist bewusst eine einzige Datei ohne Framework. Sensoren stehen in der
 Buttons und Schalter in `publish_discovery`, die Befehle in `on_message`. Bevor du eigene
 Abonnements ergänzt: MQTT-Platzhalter `+` und `#` müssen eine ganze Topic-Ebene ausmachen.
 
+## Tests
+
+Die Tests brauchen weder MQTT-Broker noch Docker oder Home Assistant, nur Python 3.9+ (Standardbibliothek):
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+Sie decken Update-Ablauf (apt), Neustart/Herunterfahren, Docker-/Diun-Brücke, Befehlsverarbeitung,
+Discovery und die Gültigkeit der MQTT-Abonnements ab. Neue Funktionen bitte mit einem Test ergänzen.
+
 ## Lizenz
 
 [MIT](LICENSE)
